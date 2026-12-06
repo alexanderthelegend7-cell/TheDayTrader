@@ -9,8 +9,8 @@ from model import dataset,evaluate
 from risk import diagnostics,risk_report,scenarios,bootstrap_paths
 from audit import evidence,feed_report
 from urllib.parse import quote
-st.set_page_config(page_title='TradeTrace AI Pro V6 — Institutional Research',page_icon='📈',layout='wide')
-st.title('TradeTrace AI Pro V6 — Institutional Research'); st.caption('Independent NSE research • No broker connection • No order execution')
+st.set_page_config(page_title='TradeTrace AI Pro V7 — Live Intelligence',page_icon='📈',layout='wide')
+st.title('TradeTrace AI Pro V7 — Live Intelligence'); st.caption('Independent NSE research • No broker connection • No order execution')
 with st.expander('Data and model status — research only'):
     st.write('Yahoo Finance is unofficial, potentially delayed and not verified for execution. Model scores are uncalibrated votes, not probabilities of profit. 90% is an experimental target, not a demonstrated result. News and global context are not model inputs except Nifty returns. Use only where data terms permit.')
 st.caption('Research only · No live execution recommendations · Accuracy measured on held-out sessions')
@@ -37,8 +37,78 @@ def headlines(q):
     r=requests.get('https://news.google.com/rss/search?q='+quote(q+' when:2d')+'&hl=en-IN&gl=IN&ceid=IN:en',timeout=12); r.raise_for_status()
     return pd.DataFrame([{'Headline':i.findtext('title'),'Published':i.findtext('pubDate'),'Link':i.findtext('link')} for i in ET.fromstring(r.content).findall('./channel/item')[:15]])
 with st.sidebar:
-    syms=st.text_area('NSE symbols',DEFAULT); minutes=st.selectbox('Interval (minutes)',[5,15]); cost=st.number_input('Estimated round-trip cost (bps)',0,200,20); threshold=st.slider('Research model vote threshold',.50,.99,.90,.01); run=st.button('Scan market',type='primary'); st.caption('Manual scans; no continuous background service. Model evaluation is on demand.')
+    syms=st.text_area('NSE symbols',DEFAULT); minutes=st.selectbox('Interval (minutes)',[5,15]); cost=st.number_input('Estimated round-trip cost (bps)',0,200,20); threshold=st.slider('Research model vote threshold',.50,.99,.90,.01); run=st.button('Scan market',type='primary'); st.caption('Manual detailed analysis remains available below the automatic scanner.')
     allowed=st.checkbox('I confirm price data access and research use are permitted by provider terms')
+from live import eligibility, forecast
+from journal import connect, record, settle, report
+from contextlib import closing
+st.subheader('Automatic intraday research scanner')
+st.caption('Refreshes while this browser session is active. No exchange-grade live data guarantee; no execution recommendations.')
+auto=st.checkbox('Enable automatic scanning',value=True)
+boost_live=st.checkbox('Use all six models (higher CPU usage)',value=True)
+limit=st.selectbox('Maximum model candidates per cycle',[2,3,5],index=0)
+@st.cache_data(ttl=120,show_spinner=False)
+def auto_fetch(symbols, interval):
+    return fetch(symbols,interval)
+@st.cache_data(ttl=300,show_spinner=False,max_entries=100)
+def auto_forecast(d,market,interval,cost,boost):
+    return forecast(d,market,interval,cost,boost)
+@st.fragment(run_every=60 if auto and allowed else None)
+def live_panel():
+    if not auto or not allowed:
+        st.info('Enable scanning and confirm provider permissions in the sidebar.'); return
+    now=pd.Timestamp.now(tz='Asia/Kolkata')
+    st.caption('Last cycle started: '+str(now.floor('s')))
+    if now.weekday()>=5 or not ('09:15'<=now.strftime('%H:%M')<'15:30'):
+        st.info('Outside regular weekday market hours. No new predictions.'); return
+    symbols=tuple(dict.fromkeys(t.strip().upper().removesuffix('.NS')+'.NS' for t in syms.split(',') if t.strip()))[:50]
+    if not symbols: return
+    try: raw=auto_fetch(symbols+('^NSEI',),minutes)
+    except Exception as ex: st.error('Feed unavailable: '+str(ex)[:160]); return
+    frames={}; rows=[]; candidates=[]
+    for ticker in symbols+('^NSEI',):
+        try:
+            d=features(extract(raw,ticker),minutes); frames[ticker]=d
+            if ticker=='^NSEI': continue
+            status=eligibility(d,minutes,pd.Timestamp.now(tz='Asia/Kolkata'))
+            row={'Stock':ticker,'Status':status,'Research classification':'Abstain','Model score':None}
+            if not d.empty:
+                row.update({'Bar start IST':str(d.index[-1]),'Technical score':int(d.Score.iloc[-1])})
+                if status=='Eligible for research only' and abs(d.Score.iloc[-1])>=60: candidates.append((abs(d.Score.iloc[-1]),ticker,row))
+            rows.append(row)
+        except Exception as ex: rows.append({'Stock':ticker,'Status':'Unavailable: '+str(ex)[:100]})
+    market=frames.get('^NSEI')
+    benchmark_ok=market is not None and eligibility(market,minutes,pd.Timestamp.now(tz='Asia/Kolkata'))=='Eligible for research only'
+    source='Yahoo research'
+    try:
+        with closing(connect()) as db:
+            for ticker,d in frames.items():
+                if ticker!='^NSEI': settle(db,ticker,d,minutes,source)
+            if benchmark_ok:
+                m=market.groupby(market.index.date).Close.pct_change()
+                for _,ticker,row in sorted(candidates,key=lambda item:item[0],reverse=True)[:limit]:
+                    try:
+                        d=frames[ticker]
+                        if d.index[-1]!=market.index[-1]: row['Status']='Benchmark timestamp mismatch'; continue
+                        result=auto_forecast(d,m,minutes,cost,boost_live)
+                        if result is None: row['Status']='Insufficient training or calibration data'; continue
+                        side,score,agree=result; row['Model score']=round(score,4)
+                        if side and agree and score>=threshold:
+                            status=eligibility(d,minutes,pd.Timestamp.now(tz='Asia/Kolkata'))
+                            if status!='Eligible for research only': row['Status']=status; continue
+                            saved=record(db,ticker,d.index[-1],minutes,side,score,cost,source,variant='v7-auto-boost' if boost_live else 'v7-auto-base')
+                            row['Research classification']='Bullish' if side==1 else 'Bearish'
+                            row['Status']='Recorded' if saved else 'Not newly recorded (duplicate or expired)'
+                    except Exception as ex: row['Status']='Model error: '+str(ex)[:120]
+            log=report(db); auto_log=log[log.version.str.contains('v7-auto',na=False)]
+        st.dataframe(pd.DataFrame(rows),hide_index=True)
+        if not benchmark_ok: st.warning('Benchmark missing or stale; no model predictions.')
+        st.caption(f'{len(candidates)} technical candidates; at most {limit} receive model evaluation per cycle. Others abstain. Cached feed may refresh only every two minutes.')
+        done=auto_log.dropna(subset=['hit']); st.write({'recorded':len(auto_log),'resolved':len(done),'net_positive_fraction':float(done.hit.mean()) if len(done) else None})
+        st.caption('Local journal may reset on free hosting; overlapping predictions are not independent. Scores do not establish accuracy.')
+        st.download_button('Export automatic journal',auto_log.to_csv(index=False),'auto_journal.csv',key='auto_export')
+    except Exception as ex: st.error('Journal or scanner error: '+str(ex)[:160])
+live_panel()
 if run and not allowed: st.warning('Confirm data permissions before fetching.')
 if run and allowed:
     symbols=tuple(dict.fromkeys(s.strip().upper().removesuffix('.NS')+'.NS' for s in syms.split(',') if s.strip()))[:50]
@@ -54,7 +124,8 @@ if run and allowed:
                 except Exception as e: errors.append({'Stock':s,'Status':str(e)[:150]})
             st.session_state['scan']=(frames,errors,minutes)
     except Exception as e: st.error(str(e))
-if 'scan' not in st.session_state: st.info('Select Scan market to begin.'); st.stop()
+if not allowed: st.session_state.pop('scan',None); st.stop()
+if 'scan' not in st.session_state: st.info('Select Scan market for optional detailed analysis.'); st.stop()
 frames,errors,interval=st.session_state['scan']; stocks=[s for s in frames if s!='^NSEI']; rows=[{'Stock':s,**snapshot(frames[s],interval)} for s in stocks]+errors
 if rows:
     table=pd.DataFrame(rows)
@@ -121,12 +192,12 @@ with f:
         except Exception as ex: st.error(str(ex))
 
 st.divider()
-st.header('V6 advanced research and prospective validation')
+st.header('Advanced research and prospective validation')
 from advanced import advanced_dataset,evaluate_advanced
 from intelligence import sentiment,explain,csv_bars
 from journal import connect,record,settle,report
 import os
-with st.expander('Advanced model / permitted data',expanded=True):
+with st.expander('Advanced model / permitted data',expanded=False):
     st.caption('Separate research model: entry at second next bar open, exit at fourth next bar close. Calibration is fitted only on earlier held-out sessions; regime calibration uses minimum class counts.')
     upload=st.file_uploader('Optional authorized OHLCV CSV for selected symbol',type='csv')
     source='Yahoo research'; ad=d; am=m
